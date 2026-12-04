@@ -449,6 +449,141 @@ class LocalWebApiTests(unittest.TestCase):
                 ["1.2.3.4", "45.155.205.233"], [], ["185.220.101.0/24"], []
             )
 
+    def test_curated_host_presets_preview_stage_and_explicit_block(self) -> None:
+        _mutate_entry("POST", "hosts", {"domain": "already-saved.example", "address": "0.0.0.0"}, self.config)
+        sample_text = (
+            "# comment\n"
+            "0.0.0.0 stalker-one.example\n"
+            "127.0.0.1 already-saved.example\n"
+            "stalker-two.example\n"
+            "not a valid domain !!\n"
+        )
+        adapter = Mock(name="adapter")
+        adapter.status.return_value = {"active_hosts_entries": []}
+        adapter.apply_hosts.return_value = {"status": "applied"}
+
+        with (
+            patch("fireblock.web_api.load_config", return_value=self.config),
+            patch("fireblock.web_api.get_platform_adapter", return_value=adapter),
+            patch(
+                "fireblock.web_api._fetch_import_text",
+                return_value=(sample_text, "raw.githubusercontent.com"),
+            ) as fetch_mock,
+        ):
+            status_list, body_list = dispatch("GET", "/api/hosts/presets")
+            self.assertEqual(status_list, 200)
+            self.assertTrue(len(body_list["presets"]) >= 10)
+            self.assertEqual(body_list["limits"]["hosts"]["saved"], 1)
+
+            status_err, _ = dispatch("GET", "/api/hosts/presets/preview", {"query": {"id": "nonexistent"}})
+            self.assertEqual(status_err, 400)
+
+            status_preview, body_preview = dispatch(
+                "GET",
+                "/api/hosts/presets/preview",
+                {"query": {"id": "stalkerware_indicators", "offset": "0", "limit": "50"}},
+            )
+            self.assertEqual(status_preview, 200)
+            self.assertEqual(body_preview["allTotal"], 3)
+            self.assertEqual(
+                [(item["domain"], item["saved"]) for item in body_preview["items"]],
+                [
+                    ("stalker-one.example", False),
+                    ("already-saved.example", True),
+                    ("stalker-two.example", False),
+                ],
+            )
+            fetch_mock.assert_called_once()
+
+            # Second preview within TTL uses cache instead of re-fetching
+            status_filtered, body_filtered = dispatch(
+                "GET",
+                "/api/hosts/presets/preview",
+                {"query": {"id": "stalkerware_indicators", "search": "two"}},
+            )
+            self.assertEqual(status_filtered, 200)
+            self.assertEqual(body_filtered["total"], 1)
+            self.assertEqual(body_filtered["items"][0]["domain"], "stalker-two.example")
+            fetch_mock.assert_called_once()
+
+            # Stage one selected domain only (no OS hosts write)
+            status_stage, body_stage = dispatch(
+                "POST",
+                "/api/hosts/presets/add",
+                {"id": "stalkerware_indicators", "values": ["stalker-one.example"], "applyBlock": False},
+            )
+            self.assertEqual(status_stage, 200)
+            self.assertEqual(body_stage["added"], 1)
+            self.assertFalse(body_stage["blocked"])
+            adapter.apply_hosts.assert_not_called()
+
+            # Explicit block for selected domain writes only that domain
+            status_block, body_block = dispatch(
+                "POST",
+                "/api/hosts/presets/add",
+                {"id": "stalkerware_indicators", "values": ["stalker-two.example"], "applyBlock": True},
+            )
+            self.assertEqual(status_block, 200)
+            self.assertEqual(body_block["added"], 1)
+            self.assertTrue(body_block["blocked"])
+            self.assertEqual(body_block["blockedCount"], 1)
+            adapter.apply_hosts.assert_called_once_with(
+                ["stalker-two.example"],
+                mappings={"stalker-two.example": "0.0.0.0"},
+            )
+
+    def test_batch_hosts_block_unblock_delete_and_large_import(self) -> None:
+        large_payload = "\n".join(f"0.0.0.0 domain-{i:04}.example" for i in range(1200))
+        adapter = Mock(name="adapter")
+        adapter.status.return_value = {"active_hosts_entries": []}
+        adapter.apply_hosts.return_value = {"status": "applied"}
+
+        with (
+            patch("fireblock.web_api.load_config", return_value=self.config),
+            patch("fireblock.web_api.get_platform_adapter", return_value=adapter),
+            patch(
+                "fireblock.web_api._fetch_import_text",
+                return_value=(large_payload, "lists.example.org"),
+            ),
+        ):
+            status_import, body_import = dispatch(
+                "POST",
+                "/api/import",
+                {"resource": "hosts", "url": "https://lists.example.org/large.txt"},
+            )
+            self.assertEqual(status_import, 200)
+            self.assertEqual(body_import["added"], 1200)
+
+            status_block, body_block = dispatch(
+                "POST",
+                "/api/entries/hosts/block",
+                {"values": ["domain-0001.example", "domain-0002.example"]},
+            )
+            self.assertEqual(status_block, 200)
+            self.assertEqual(body_block["count"], 2)
+            adapter.apply_hosts.assert_called_with(
+                ["domain-0001.example", "domain-0002.example"],
+                mappings={"domain-0001.example": "0.0.0.0", "domain-0002.example": "0.0.0.0"},
+            )
+
+            adapter.status.return_value = {
+                "active_hosts_entries": [
+                    {"domain": "domain-0001.example", "address": "0.0.0.0"},
+                    {"domain": "domain-0002.example", "address": "0.0.0.0"},
+                ]
+            }
+            status_del, body_del = dispatch(
+                "DELETE",
+                "/api/entries/hosts",
+                {"values": ["domain-0001.example"]},
+            )
+            self.assertEqual(status_del, 200)
+            self.assertEqual(body_del["counts"]["hosts"], 1199)
+            adapter.apply_hosts.assert_called_with(
+                ["domain-0002.example"],
+                mappings={"domain-0002.example": "0.0.0.0"},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

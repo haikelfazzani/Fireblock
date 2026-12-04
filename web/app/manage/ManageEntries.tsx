@@ -3,6 +3,7 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useToast } from "../components/ToastProvider";
+import CuratedHostLists from "./CuratedHostLists";
 
 type Resource = "hosts" | "firewall";
 type HostEntry = { domain: string; address: string; source: string; blocked: boolean };
@@ -49,6 +50,7 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
   const [editing, setEditing] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [selectedRows, setSelectedRows] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async (offset = 0, append = false) => {
     setLoading(true);
@@ -66,6 +68,7 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
       const [page, statusBody] = await Promise.all([readJson(entriesResponse), readJson(statusResponse)]) as [EntryPage, { platform: PlatformStatus }];
       const pageRows = isHosts ? page.hosts : page.firewall;
       setRows((current) => append ? [...current, ...pageRows] : pageRows);
+      if (!append) setSelectedRows({});
       setTotal(page.counts[resource]);
       setNextOffset(offset + pageRows.length);
       setStatus(statusBody.platform);
@@ -187,6 +190,44 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
     if (window.confirm(detail)) void mutate("DELETE", { oldValue: value });
   }
 
+  async function batchChangeBlockState(values: string[], shouldBlock: boolean) {
+    if (!values.length) return;
+    const confirmed = window.confirm(
+      shouldBlock
+        ? `Block ${values.length} selected domain${values.length === 1 ? "" : "s"} in your system hosts file?`
+        : `Unblock ${values.length} selected domain${values.length === 1 ? "" : "s"} from your system hosts file?`,
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      const action = shouldBlock ? "block" : "unblock";
+      await readJson(await fetch(`/api/entries/${resource}/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ values }),
+      }));
+      await load();
+      toast.success(
+        shouldBlock
+          ? `${values.length} selected domain${values.length === 1 ? "" : "s"} blocked on this device.`
+          : `${values.length} selected domain${values.length === 1 ? "" : "s"} removed from the active block.`,
+      );
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : `Unable to ${shouldBlock ? "block" : "unblock"} selected entries.`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function batchDeleteHosts(values: string[]) {
+    if (!values.length) return;
+    const confirmed = window.confirm(
+      `Remove ${values.length} selected domain${values.length === 1 ? "" : "s"} from your saved list (and unblock any active mappings)?`,
+    );
+    if (!confirmed) return;
+    await mutate("DELETE", { values });
+  }
+
   const activeHosts = new Set((status?.active_hosts_entries || []).map(
     (item) => `${item.domain.toLowerCase()}=${item.address.toLowerCase()}`,
   ));
@@ -194,6 +235,10 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
   const firewallUnknown = status?.active_firewall_rules === undefined || status.active_firewall_rules < 0;
   const firewallRules = status?.active_firewall_rules ?? 0;
   const currentCount = rows.length;
+  const selectedList = rows
+    .map((entry) => (isHosts ? (entry as HostEntry).domain : (entry as FirewallEntry).value))
+    .filter((value) => Boolean(selectedRows[value]));
+  const allLoadedSelected = currentCount > 0 && selectedList.length === currentCount;
 
   return (
     <div className="space-y-7">
@@ -282,9 +327,17 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
             <input aria-label="HTTPS URL to plain text list" type="url" required className="min-w-0 flex-1 rounded-lg border border-white/10 bg-[#0b0f10] px-3 py-2.5 font-mono text-xs text-slate-200 outline-none placeholder:text-slate-600 focus:border-lime-200/40" value={importUrl} onChange={(event) => setImportUrl(event.target.value)} placeholder="https://example.org/blocklist.txt" />
             <button type="submit" disabled={busy} className="h-10 shrink-0 rounded-lg border border-white/10 bg-white/[0.035] px-4 text-xs font-medium text-slate-200 transition hover:bg-white/[0.07] disabled:opacity-50">Import list</button>
           </div>
-          <p className="mt-3 text-[10px] leading-5 text-slate-600">Public HTTPS text only · up to 2 MiB / 1,000 domains or 5,000 IP entries · imported lines are staged, never blocked automatically.</p>
+          <p className="mt-3 text-[10px] leading-5 text-slate-600">Public HTTPS text only · up to 2 MiB / 25,000 domains or 5,000 IP entries · imported lines are staged, never blocked automatically.</p>
         </form>
       </section>
+
+      {isHosts && (
+        <CuratedHostLists
+          busy={busy}
+          isAdmin={Boolean(status?.is_admin)}
+          onChanged={() => load(0, false)}
+        />
+      )}
 
       <section className="overflow-hidden rounded-2xl border border-white/[0.07] bg-[#111618]">
         <div className="flex flex-col justify-between gap-4 border-b border-white/[0.06] p-5 sm:flex-row sm:items-center">
@@ -298,6 +351,56 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
             {search && <button type="button" className="h-9 rounded-lg px-2 text-xs text-slate-500 hover:text-white" onClick={() => { setSearchText(""); setSearch(""); }}>Clear</button>}
           </form>
         </div>
+        {isHosts && currentCount > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] bg-[#0d1113] px-5 py-3">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={allLoadedSelected}
+                disabled={busy}
+                onChange={() => {
+                  const next: Record<string, boolean> = {};
+                  if (!allLoadedSelected) {
+                    for (const entry of rows) {
+                      next[(entry as HostEntry).domain] = true;
+                    }
+                  }
+                  setSelectedRows(next);
+                }}
+                className="h-4 w-4 accent-lime-300"
+              />
+              <span>Select loaded ({selectedList.length} selected)</span>
+            </label>
+            {selectedList.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void batchChangeBlockState(selectedList, true)}
+                  className="h-8 rounded-lg bg-lime-300 px-3 text-[11px] font-semibold text-[#151a0f] transition hover:bg-lime-200 disabled:opacity-40"
+                >
+                  Block selected
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void batchChangeBlockState(selectedList, false)}
+                  className="h-8 rounded-lg border border-white/10 px-3 text-[11px] text-slate-300 transition hover:bg-white/[0.05] disabled:opacity-40"
+                >
+                  Unblock selected
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void batchDeleteHosts(selectedList)}
+                  className="h-8 rounded-lg px-2.5 text-[11px] text-rose-300/80 transition hover:bg-rose-300/[0.06] hover:text-rose-200 disabled:opacity-40"
+                >
+                  Delete selected
+                </button>
+              </div>
+            )}
+          </div>
+        )}
         <div className="divide-y divide-white/[0.045]">
           {(rows as Array<HostEntry | FirewallEntry>).map((entry) => {
             const value = isHosts ? (entry as HostEntry).domain : (entry as FirewallEntry).value;
@@ -307,6 +410,21 @@ export default function ManageEntries({ resource }: { resource: Resource }) {
             const blocked = liveBlocked;
             return (
               <div key={value} className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center">
+                {isHosts && (
+                  <input
+                    type="checkbox"
+                    aria-label={`Select ${value}`}
+                    checked={Boolean(selectedRows[value])}
+                    disabled={busy}
+                    onChange={() =>
+                      setSelectedRows((current) => ({
+                        ...current,
+                        [value]: !current[value],
+                      }))
+                    }
+                    className="h-4 w-4 shrink-0 accent-lime-300"
+                  />
+                )}
                 <div className="min-w-0 flex-1">
                   <p className="break-all font-mono text-xs text-slate-200">{value}</p>
                   <p className="mt-1 text-[10px] text-slate-600">{isHosts ? `${(entry as HostEntry).address} · ` : `${(entry as FirewallEntry).kind} · `}{entry.source}</p>

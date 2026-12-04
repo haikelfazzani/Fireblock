@@ -7,6 +7,7 @@ import os
 import socket
 import ssl
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +28,7 @@ from .platforms_intel import (
     compute_overall_verdict,
     get_platform_tasks,
 )
-from .sources import BUILTIN_FEEDS, build_custom_feed_sources
+from .sources import BUILTIN_FEEDS, CURATED_HOST_LISTS, build_custom_feed_sources
 from .validators import (
     classify_target,
     is_public_routable_ip,
@@ -37,11 +38,13 @@ from .validators import (
 
 
 LOCAL_RULES_FILE = "local_rules.json"
-MAX_MANUAL_HOSTS = 1000
+MAX_MANUAL_HOSTS = 25000
 MAX_MANUAL_FIREWALL_ENTRIES = 10000
 MAX_IMPORTED_ENTRIES = 5000
+MAX_IMPORTED_HOSTS = 25000
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 MAX_ACTIVITY_EVENTS = 500
+PRESET_CACHE_TTL_SECONDS = 900
 
 
 def read_local_rules(data_dir: Path) -> Dict[str, object]:
@@ -321,6 +324,39 @@ def _mutate_entry(
         blocked_hosts = rules["blocked_hosts"]
         sources = rules["host_sources"]
         assert isinstance(hosts, dict) and isinstance(blocked_hosts, dict) and isinstance(sources, dict)
+        if method == "DELETE" and isinstance(body.get("values"), list):
+            raw_values = body["values"]
+            assert isinstance(raw_values, list)
+            targets: List[str] = []
+            for raw_item in raw_values:
+                domain = parse_domain(str(raw_item))
+                if domain and domain in hosts and domain not in targets:
+                    targets.append(domain)
+            if not targets:
+                raise ValueError("Select at least one saved domain to remove.")
+            live_targets = [
+                domain for domain in targets
+                if domain in blocked_hosts or _entry_is_live("hosts", domain)
+            ]
+            if live_targets:
+                adapter = get_platform_adapter()
+                status = adapter.status()
+                _apply_block_targets("hosts", live_targets, rules, adapter, status, blocked=False)
+                hosts = rules["hosts"]
+                sources = rules["host_sources"]
+                assert isinstance(hosts, dict) and isinstance(sources, dict)
+            for domain in targets:
+                hosts.pop(domain, None)
+                sources.pop(domain, None)
+            rules["hosts"] = hosts
+            rules["host_sources"] = sources
+            _write_rules(config.data_dir, rules)
+            _record_activity(
+                config.data_dir,
+                "delete_hosts",
+                {"value": f"{len(targets)} domains", "count": len(targets)},
+            )
+            return _entries(config, resource, 0, 10)
         old_domain = parse_domain(str(body.get("oldValue", body.get("domain", ""))))
         if method in ("PUT", "DELETE") and not old_domain:
             raise ValueError("A valid existing domain is required.")
@@ -495,6 +531,38 @@ def _set_blocked(resource: str, target: str, blocked: bool, config: FireblockCon
     return {"result": result, "entries": _entries(config, resource, 0, 10)}
 
 
+def _set_blocked_many(
+    resource: str,
+    raw_targets: List[object],
+    blocked: bool,
+    config: FireblockConfig,
+) -> Dict[str, object]:
+    """Block or unblock multiple saved entries in a single explicit OS update."""
+    targets: List[str] = []
+    seen = set()
+    for raw_item in raw_targets:
+        text = str(raw_item).strip()
+        if not text:
+            continue
+        normalized = parse_domain(text) if resource == "hosts" else _normalize_firewall_value(text)
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            targets.append(normalized)
+    if not targets:
+        raise ValueError("Select at least one valid saved entry first.")
+    rules = read_local_rules(config.data_dir)
+    adapter = get_platform_adapter()
+    status = adapter.status()
+    result = _apply_block_targets(resource, targets, rules, adapter, status, blocked=blocked)
+    _write_rules(config.data_dir, rules)
+    _record_activity(
+        config.data_dir,
+        f"{'block' if blocked else 'unblock'}_{resource}",
+        {"value": f"{len(targets)} entries", "count": len(targets), "status": "success"},
+    )
+    return {"result": result, "count": len(targets), "entries": _entries(config, resource, 0, 10)}
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, hostname: str, address: str, port: int, timeout: int) -> None:
         super().__init__(hostname, port=port, timeout=timeout, context=ssl.create_default_context())
@@ -559,6 +627,213 @@ def _fetch_import_text(url: str) -> Tuple[str, str]:
         raise ValueError("Import file must be UTF-8 encoded text.") from exc
 
 
+def _extract_domains_from_text(text: str) -> Tuple[List[str], int]:
+    """Parse unique valid domains from hosts-file or domain-per-line text."""
+    domains_out: List[str] = []
+    seen = set()
+    skipped = 0
+    for raw_line in text.splitlines():
+        tokens = raw_line.split("#", 1)[0].split()
+        if not tokens:
+            continue
+        try:
+            ipaddress.ip_address(tokens[0])
+            candidates = tokens[1:]
+        except ValueError:
+            candidates = tokens
+        for token in candidates:
+            domain = parse_domain(token)
+            if not domain or domain in seen:
+                skipped += 1
+                continue
+            seen.add(domain)
+            domains_out.append(domain)
+    return domains_out, skipped
+
+
+def _get_host_preset(preset_id: str) -> Dict[str, object]:
+    target_id = preset_id.strip()
+    for item in CURATED_HOST_LISTS:
+        if item["id"] == target_id:
+            return item
+    raise ValueError("Unknown curated hosts blocklist.")
+
+
+def _fetch_preset_text(preset: Dict[str, object], config: FireblockConfig, refresh: bool = False) -> str:
+    """Fetch a curated blocklist text file, using a short-lived cache for pagination."""
+    preset_id = str(preset["id"])
+    cache_dir = config.cache_dir / "presets"
+    cache_path = cache_dir / f"{preset_id}.txt"
+    if not refresh and cache_path.is_file():
+        try:
+            age = time.time() - cache_path.stat().st_mtime
+            if age < PRESET_CACHE_TTL_SECONDS:
+                return cache_path.read_text(encoding="utf-8")
+        except OSError:
+            pass
+
+    text, _ = _fetch_import_text(str(preset["url"]))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f"{preset_id}-", suffix=".tmp", dir=str(cache_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            file.write(text)
+        os.replace(temp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(temp_name)
+        except OSError:
+            pass
+    return text
+
+
+def _host_presets(config: FireblockConfig) -> Dict[str, object]:
+    """Return curated hosts blocklist metadata and current saved-hosts capacity."""
+    rules = read_local_rules(config.data_dir)
+    saved_hosts = rules["hosts"]
+    assert isinstance(saved_hosts, dict)
+    return {
+        "presets": CURATED_HOST_LISTS,
+        "limits": {"hosts": {"saved": len(saved_hosts), "max": MAX_MANUAL_HOSTS}},
+    }
+
+
+def _preview_host_preset(
+    config: FireblockConfig,
+    preset_id: str,
+    offset: int = 0,
+    limit: int = 50,
+    search: str = "",
+    refresh: bool = False,
+) -> Dict[str, object]:
+    """Fetch and paginate domains from a curated blocklist without saving anything."""
+    preset = _get_host_preset(preset_id)
+    text = _fetch_preset_text(preset, config, refresh=refresh)
+    all_domains, _ = _extract_domains_from_text(text)
+
+    rules = read_local_rules(config.data_dir)
+    saved_hosts = rules["hosts"]
+    blocked_hosts = rules["blocked_hosts"]
+    host_sources = rules["host_sources"]
+    assert isinstance(saved_hosts, dict) and isinstance(blocked_hosts, dict) and isinstance(host_sources, dict)
+
+    search_cf = search.strip().casefold()
+    matched = [domain for domain in all_domains if not search_cf or search_cf in domain]
+    selected_offset = max(0, offset)
+    selected_limit = max(1, min(200, limit))
+    page_domains = matched[selected_offset : selected_offset + selected_limit]
+    return {
+        "preset": preset,
+        "total": len(matched),
+        "allTotal": len(all_domains),
+        "offset": selected_offset,
+        "limit": selected_limit,
+        "limits": {"saved": len(saved_hosts), "max": MAX_MANUAL_HOSTS},
+        "items": [
+            {
+                "domain": domain,
+                "saved": domain in saved_hosts,
+                "blocked": domain in blocked_hosts,
+                "source": host_sources.get(domain, ""),
+            }
+            for domain in page_domains
+        ],
+    }
+
+
+def _add_host_preset(body: Dict[str, object], config: FireblockConfig) -> Dict[str, object]:
+    """Stage or explicitly block selected or all domains from a curated hosts list."""
+    preset_id = str(body.get("id", "")).strip()
+    preset = _get_host_preset(preset_id)
+    raw_values = body.get("values")
+    search = str(body.get("search", "")).strip().casefold()
+    apply_block = body.get("applyBlock", False)
+    if not isinstance(apply_block, bool):
+        raise ValueError("applyBlock must be true or false.")
+    if raw_values is not None and not isinstance(raw_values, list):
+        raise ValueError("values must be a list of domain names.")
+
+    skipped_invalid = 0
+    candidates: List[str] = []
+    if raw_values is not None:
+        seen = set()
+        for raw_item in raw_values:
+            domain = parse_domain(str(raw_item))
+            if not domain:
+                skipped_invalid += 1
+                continue
+            if domain not in seen:
+                seen.add(domain)
+                candidates.append(domain)
+    else:
+        text = _fetch_preset_text(preset, config)
+        all_domains, _ = _extract_domains_from_text(text)
+        candidates = [d for d in all_domains if not search or search in d]
+
+    if not candidates:
+        raise ValueError("No valid domains matched this curated list.")
+
+    rules = read_local_rules(config.data_dir)
+    entries = rules["hosts"]
+    sources_map = rules["host_sources"]
+    assert isinstance(entries, dict) and isinstance(sources_map, dict)
+
+    source_tag = f"preset:{preset_id}"
+    added: List[str] = []
+    skipped_existing = 0
+    capped_remaining = 0
+    target_values: List[str] = []
+
+    for domain in candidates:
+        if domain in entries:
+            skipped_existing += 1
+            if raw_values is not None:
+                target_values.append(domain)
+            continue
+        if len(entries) >= MAX_MANUAL_HOSTS:
+            capped_remaining += 1
+            continue
+        entries[domain] = "0.0.0.0"
+        sources_map[domain] = source_tag
+        added.append(domain)
+        target_values.append(domain)
+
+    rules["hosts"] = entries
+    rules["host_sources"] = sources_map
+
+    if not target_values and capped_remaining > 0:
+        raise ValueError(f"The saved hosts list has reached its {MAX_MANUAL_HOSTS:,}-entry limit.")
+
+    if apply_block and target_values:
+        adapter = get_platform_adapter()
+        status = adapter.status()
+        _apply_block_targets("hosts", target_values, rules, adapter, status, blocked=True)
+
+    if added or (apply_block and target_values):
+        _write_rules(config.data_dir, rules)
+        _record_activity(
+            config.data_dir,
+            "preset_block_hosts" if apply_block else "preset_add_hosts",
+            {
+                "value": preset_id,
+                "count": len(target_values) if apply_block else len(added),
+                "status": "blocked" if apply_block else "staged",
+            },
+        )
+
+    return {
+        "id": preset_id,
+        "name": preset["name"],
+        "added": len(added),
+        "skippedExisting": skipped_existing,
+        "skippedInvalid": skipped_invalid,
+        "cappedRemaining": capped_remaining,
+        "blocked": apply_block,
+        "blockedCount": len(target_values) if apply_block else 0,
+        "totalSaved": len(entries),
+    }
+
+
 def _import_list(body: Dict[str, object], config: FireblockConfig) -> Dict[str, object]:
     resource = str(body.get("resource", ""))
     if resource not in ("hosts", "firewall"):
@@ -576,25 +851,16 @@ def _import_list(body: Dict[str, object], config: FireblockConfig) -> Dict[str, 
         entries = rules["hosts"]
         sources = rules["host_sources"]
         assert isinstance(entries, dict) and isinstance(sources, dict)
-        for raw_line in text.splitlines():
-            tokens = raw_line.split("#", 1)[0].split()
-            if not tokens:
+        parsed_domains, skipped = _extract_domains_from_text(text)
+        for domain in parsed_domains:
+            if domain in entries:
+                skipped += 1
                 continue
-            try:
-                ipaddress.ip_address(tokens[0])
-                domains = tokens[1:]
-            except ValueError:
-                domains = tokens
-            for token in domains:
-                domain = parse_domain(token)
-                if not domain or domain in entries:
-                    skipped += 1
-                    continue
-                if len(entries) >= MAX_MANUAL_HOSTS or len(added) >= MAX_IMPORTED_ENTRIES:
-                    raise ValueError(f"Import exceeds the {min(MAX_MANUAL_HOSTS, MAX_IMPORTED_ENTRIES)} host-entry limit.")
-                entries[domain] = "0.0.0.0"
-                sources[domain] = source
-                added.append(domain)
+            if len(entries) >= MAX_MANUAL_HOSTS or len(added) >= MAX_IMPORTED_HOSTS:
+                raise ValueError(f"Import exceeds the {min(MAX_MANUAL_HOSTS, MAX_IMPORTED_HOSTS):,} host-entry limit.")
+            entries[domain] = "0.0.0.0"
+            sources[domain] = source
+            added.append(domain)
         rules["hosts"] = entries
         rules["host_sources"] = sources
     else:
@@ -1126,8 +1392,28 @@ def dispatch(method: str, path: str, body: Optional[Dict[str, object]] = None) -
         ) and method == "POST":
             parts = path.strip("/").split("/")
             resource, action = parts[-2], parts[-1]
+            raw_values = data.get("values")
+            if isinstance(raw_values, list):
+                return 200, _set_blocked_many(resource, raw_values, action == "block", config)
             target = str(data.get("value", "")).strip()
             return 200, _set_blocked(resource, target, action == "block", config)
+        if path == "/api/hosts/presets" and method == "GET":
+            return 200, _host_presets(config)
+        if path == "/api/hosts/presets/preview" and method == "GET":
+            query = data.get("query", {})
+            if not isinstance(query, dict):
+                query = {}
+            try:
+                offset = max(0, int(query.get("offset", 0)))
+                limit = max(1, min(200, int(query.get("limit", 50))))
+            except (TypeError, ValueError):
+                raise ValueError("Preset preview pagination requires numeric offset and limit values.")
+            preset_id = str(query.get("id", ""))
+            search = str(query.get("search", ""))
+            refresh = str(query.get("refresh", "")).lower() in ("1", "true", "yes")
+            return 200, _preview_host_preset(config, preset_id, offset, limit, search, refresh)
+        if path == "/api/hosts/presets/add" and method == "POST":
+            return 200, _add_host_preset(data, config)
         if path == "/api/hosts/restore-default" and method == "POST":
             if adapter.name != "windows":
                 raise ValueError("Restoring the Microsoft default hosts file is only available on Windows.")
