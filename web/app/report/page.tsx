@@ -3,11 +3,41 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { useToast } from "../components/ToastProvider";
 
+type SourceDetails = {
+  status?: string;
+  count?: number;
+  note?: string;
+  error?: string;
+  description?: string;
+  category?: string;
+  kind?: string;
+  url?: string;
+  breakdown?: { ip?: number; cidr?: number; domain?: number };
+};
+
 type Report = {
   counts: Record<string, number>;
-  sources: Record<string, { status?: string; count?: number; note?: string; error?: string }>;
+  sources: Record<string, SourceDetails>;
   errors: string[];
 };
+
+function formatBreakdown(breakdown?: { ip?: number; cidr?: number; domain?: number }): string[] {
+  if (!breakdown) return [];
+  const parts: string[] = [];
+  if (breakdown.ip) parts.push(`${breakdown.ip.toLocaleString()} IP${breakdown.ip === 1 ? "" : "s"}`);
+  if (breakdown.cidr) parts.push(`${breakdown.cidr.toLocaleString()} CIDR${breakdown.cidr === 1 ? "" : "s"}`);
+  if (breakdown.domain) parts.push(`${breakdown.domain.toLocaleString()} domain${breakdown.domain === 1 ? "" : "s"}`);
+  return parts;
+}
+
+function sourceHost(url?: string): string {
+  if (!url) return "";
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "";
+  }
+}
 
 type SourceIndicator = {
   value: string;
@@ -336,7 +366,53 @@ export default function ReportPage() {
                         </span>
                       </td>
                       <td>{Number(item.count ?? 0).toLocaleString()}</td>
-                      <td className="hint">{item.error || item.note || "—"}</td>
+                      <td className="hint">
+                        {(() => {
+                          const breakdownParts = formatBreakdown(item.breakdown);
+                          const host = sourceHost(item.url);
+                          const noteOrError = item.error || item.note;
+                          if (!item.description && !item.category && !breakdownParts.length && !noteOrError) {
+                            return "—";
+                          }
+                          return (
+                            <div style={{ display: "grid", gap: "5px" }}>
+                              {item.description && (
+                                <span style={{ color: "var(--ink)" }}>{item.description}</span>
+                              )}
+                              {(item.category || breakdownParts.length > 0 || host) && (
+                                <div className="row" style={{ gap: "6px", flexWrap: "wrap" }}>
+                                  {item.category && (
+                                    <span className="count-pill" style={{ textTransform: "uppercase" }}>
+                                      {item.category}
+                                    </span>
+                                  )}
+                                  {breakdownParts.map((part) => (
+                                    <span className="count-pill" key={part}>
+                                      {part}
+                                    </span>
+                                  ))}
+                                  {host && (
+                                    <span className="mono" style={{ fontSize: "11px", color: "var(--quiet)" }}>
+                                      {host}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                              {noteOrError && (
+                                <span
+                                  className="mono"
+                                  style={{
+                                    fontSize: "11px",
+                                    color: item.status === "error" ? "#fca5a5" : "#fcd34d",
+                                  }}
+                                >
+                                  {noteOrError}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
                       <td onClick={(event) => event.stopPropagation()}>
                         <button
                           type="button"
@@ -376,6 +452,11 @@ export default function ReportPage() {
                 <div>
                   <span className="overline">FETCHED DATA</span>
                   <h2 className="mono">{selectedSource}</h2>
+                  {report?.sources?.[selectedSource]?.description && (
+                    <p className="hint" style={{ margin: "4px 0 0" }}>
+                      {report.sources[selectedSource].description}
+                    </p>
+                  )}
                 </div>
                 <div className="row">
                   {sourceData && (

@@ -369,6 +369,40 @@ def build_custom_feed_sources(custom_defs: List[Dict[str, str]]) -> List[FeedSou
     return feeds
 
 
+PLATFORM_FEED_METADATA: Dict[str, Dict[str, str]] = {
+    "abuseipdb_blacklist": {
+        "category": "suspicious",
+        "kind": "ip",
+        "description": "AbuseIPDB high-confidence malicious & abusive IP blacklist",
+        "url": "https://api.abuseipdb.com/api/v2/blacklist",
+    },
+    "alienvault_otx": {
+        "category": "threat",
+        "kind": "mixed",
+        "description": "AlienVault OTX subscribed threat intelligence pulses (IPs, CIDRs & domains)",
+        "url": "https://otx.alienvault.com/api/v1/pulses/subscribed",
+    },
+    "threatfox_api": {
+        "category": "malware",
+        "kind": "mixed",
+        "description": "abuse.ch ThreatFox recent malware & botnet C2 IOC export",
+        "url": "https://threatfox-api.abuse.ch/api/v1/",
+    },
+    "urlhaus_hostfile": {
+        "category": "malware",
+        "kind": "domain",
+        "description": "abuse.ch URLhaus active malware distribution hostfile",
+        "url": "https://urlhaus.abuse.ch/downloads/hostfile/",
+    },
+    "virustotal_intel": {
+        "category": "malware",
+        "kind": "mixed",
+        "description": "VirusTotal Intelligence live hunt / threat feed (Enterprise API key)",
+        "url": "https://www.virustotal.com/api/v3/intelligence/search",
+    },
+}
+
+
 CURATED_HOST_LISTS: List[Dict[str, object]] = [
     {
         "id": "stalkerware_indicators",

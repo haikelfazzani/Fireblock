@@ -411,6 +411,13 @@ class LocalWebApiTests(unittest.TestCase):
             self.assertEqual(status_sources, 200)
             self.assertFalse(any("haikel" in f["name"] for f in body_sources["feeds"]))
 
+            status_report, body_report = dispatch("GET", "/api/report")
+            self.assertEqual(status_report, 200)
+            openphish_details = body_report["sources"]["openphish"]
+            self.assertEqual(openphish_details["category"], "phishing")
+            self.assertIn("OpenPhish", openphish_details["description"])
+            self.assertEqual(openphish_details["breakdown"], {"ip": 2, "cidr": 1, "domain": 2})
+
             status_err, body_err = dispatch("GET", "/api/report/source", {"query": {"source": "haikel_domains"}})
             self.assertEqual(status_err, 400)
             self.assertIn("removed", body_err["error"])

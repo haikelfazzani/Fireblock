@@ -28,7 +28,7 @@ from .platforms_intel import (
     compute_overall_verdict,
     get_platform_tasks,
 )
-from .sources import BUILTIN_FEEDS, CURATED_HOST_LISTS, build_custom_feed_sources
+from .sources import BUILTIN_FEEDS, CURATED_HOST_LISTS, PLATFORM_FEED_METADATA, build_custom_feed_sources
 from .validators import (
     classify_target,
     is_public_routable_ip,
@@ -1062,6 +1062,44 @@ def _classify_indicator_for_report(value: str) -> Tuple[str, Optional[str]]:
     return "unknown", None
 
 
+def _enrich_report_sources(report: object, config: FireblockConfig) -> Dict[str, Dict[str, object]]:
+    """Attach feed metadata and per-kind indicator breakdowns to saved report source stats."""
+    from .models import AggregationReport
+
+    assert isinstance(report, AggregationReport)
+    meta_by_name: Dict[str, Dict[str, str]] = dict(PLATFORM_FEED_METADATA)
+    for feed in list(BUILTIN_FEEDS) + build_custom_feed_sources(config.custom_feeds):
+        meta_by_name[feed.name] = {
+            "category": feed.category,
+            "kind": feed.kind,
+            "description": feed.description,
+            "url": feed.url,
+        }
+
+    breakdowns: Dict[str, Dict[str, int]] = {}
+    for indicator, sources in report.indicator_sources.items():
+        ind_kind, _ = _classify_indicator_for_report(indicator)
+        if ind_kind not in ("ip", "cidr", "domain"):
+            continue
+        for src in sources:
+            counts = breakdowns.setdefault(src, {"ip": 0, "cidr": 0, "domain": 0})
+            counts[ind_kind] += 1
+
+    enriched: Dict[str, Dict[str, object]] = {}
+    for name, raw_stats in report.source_stats.items():
+        entry = dict(raw_stats)
+        meta = meta_by_name.get(name)
+        if meta:
+            entry.setdefault("description", meta["description"])
+            entry.setdefault("category", meta["category"])
+            entry.setdefault("kind", meta["kind"])
+            entry.setdefault("url", meta["url"])
+        if name in breakdowns:
+            entry["breakdown"] = breakdowns[name]
+        enriched[name] = entry
+    return enriched
+
+
 def _report_source_items(
     config: FireblockConfig,
     source: str,
@@ -1340,7 +1378,7 @@ def dispatch(method: str, path: str, body: Optional[Dict[str, object]] = None) -
                     "cidrs_v6": len(report.cidrs_v6),
                     "domains": len(report.domains),
                 },
-                "sources": report.source_stats,
+                "sources": _enrich_report_sources(report, config),
                 "errors": report.errors,
             }
         if path == "/api/report/source" and method == "GET":
