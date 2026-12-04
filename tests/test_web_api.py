@@ -413,6 +413,7 @@ class LocalWebApiTests(unittest.TestCase):
 
             status_report, body_report = dispatch("GET", "/api/report")
             self.assertEqual(status_report, 200)
+            self.assertIsNotNone(body_report["updatedAt"])
             openphish_details = body_report["sources"]["openphish"]
             self.assertEqual(openphish_details["category"], "phishing")
             self.assertIn("OpenPhish", openphish_details["description"])

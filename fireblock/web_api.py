@@ -1370,6 +1370,11 @@ def dispatch(method: str, path: str, body: Optional[Dict[str, object]] = None) -
             }
         if path == "/api/report" and method == "GET":
             report = load_saved_indicators(config.data_dir)
+            report_path = config.data_dir / "report.json"
+            try:
+                updated_at = datetime.fromtimestamp(report_path.stat().st_mtime, timezone.utc).isoformat()
+            except FileNotFoundError:
+                updated_at = None
             return 200, {
                 "counts": {
                     "ips_v4": len(report.ips_v4),
@@ -1378,6 +1383,7 @@ def dispatch(method: str, path: str, body: Optional[Dict[str, object]] = None) -
                     "cidrs_v6": len(report.cidrs_v6),
                     "domains": len(report.domains),
                 },
+                "updatedAt": updated_at,
                 "sources": _enrich_report_sources(report, config),
                 "errors": report.errors,
             }
