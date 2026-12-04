@@ -1,9 +1,14 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-./hosts-file/index.sh
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-./firewall/common-rules.sh
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -m fireblock update "$@"
+elif command -v python >/dev/null 2>&1; then
+  exec python -m fireblock update "$@"
+fi
 
-./firewall/block_range.sh
-
-./firewall/block_ips.sh
+echo "Python 3 not found; install Python 3.9+ to fetch indicators. No system rules were changed." >&2
+exit 1

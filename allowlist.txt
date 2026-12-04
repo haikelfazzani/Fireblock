@@ -1,0 +1,5 @@
+# Fireblock Allowlist (one IP, CIDR, or domain per line)
+# Entries here will never be blocked even if reported by a feed.
+1.1.1.1
+8.8.8.8
+9.9.9.9

@@ -1,0 +1,18 @@
+{
+  "request_timeout": 25,
+  "max_workers": 8,
+  "ipsum_min_score": 2,
+  "abuseipdb_min_confidence": 90,
+  "abuseipdb_limit": 10000,
+  "vt_rate_limit_per_min": 4,
+  "allowlist_ips": [
+    "1.1.1.1",
+    "8.8.8.8",
+    "9.9.9.9"
+  ],
+  "allowlist_domains": [
+    "github.com",
+    "gitlab.com"
+  ],
+  "custom_feeds": []
+}

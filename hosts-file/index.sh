@@ -1,55 +1,40 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-# colors
-Color_Off='\033[0m' # Text Reset
-Red='\033[0;31m'    # Red
-Green='\033[0;32m'  # Green
-Yellow='\033[0;33m' # Yellow
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$SCRIPT_DIR"
 
-# update /etc/hosts
-declare -a remote_files=(
-  "_domains"
-)
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -m fireblock apply --hosts "$@"
+elif command -v python >/dev/null 2>&1; then
+  exec python -m fireblock apply --hosts "$@"
+fi
 
-TEMP_FILE_PATH='./hosts-file/hosts_file.tmp'
-HOSTS_FILE_PATH='/etc/hosts'
-
+# Legacy bash fallback (Linux only)
+TEMP_FILE_PATH="./hosts-file/hosts_file.tmp"
+HOSTS_FILE_PATH="/etc/hosts"
 date=$(date +%F)
 hostname=$(hostname)
 
-echo -e ">>${Green} [Start] updating /etc/hosts ${Color_Off}"
+echo ">> [Start] updating /etc/hosts"
 
-HEADER="# Last updated: $date\n
-\n
-# The following lines are desirable for IPv4 capable hosts\n
-\n\n
-127.0.0.1       localhost\n
-127.0.1.1       $hostname\n
-# The following lines are desirable for IPv6 capable hosts\n
-\n\n
-::1             localhost ip6-localhost ip6-loopback\n
-fe00::0         ip6-localnet\n
-ff02::1         ip6-allnodes\n
-ff02::2         ip6-allrouters\n
-ff02::3         ip6-allhosts\n
-\n\n
-# The following lines are desirable for blocked domains\n
-\n"
+cat <<EOF >"$TEMP_FILE_PATH"
+# Last updated: $date
+127.0.0.1       localhost
+127.0.1.1       $hostname
+::1             localhost ip6-localhost ip6-loopback
 
-echo -e $HEADER >$TEMP_FILE_PATH
+# Blocked domains
+EOF
 
-for i in "${remote_files[@]}"; do
-  domains=$(curl -s -X GET \
-    -H "Content-type: text/plain; charset=UTF-8" \
-    -H "Accept: text/plain; charset=UTF-8" \
-    "https://gitlab.com/haikelfazzani/blocklist/-/raw/master/hosts/$i.txt")
+domains=$(curl -s -X GET \
+  -H "Content-type: text/plain; charset=UTF-8" \
+  -H "Accept: text/plain; charset=UTF-8" \
+  "https://phishing.army/download/phishing_army_blocklist.txt")
 
-  echo "$domains" | sed 's/[|^]//g; /^$/d; s/ *$//' | sed -E "/^[^#]/ s/^/0.0.0.0       /" >>$TEMP_FILE_PATH
-  echo -e "> ${Yellow} [End Processing] $i ${Color_Off}"
-done
+echo "$domains" | sed 's/[|^]//g; /^$/d; s/ *$//' | sed -E "/^[^#]/ s/^/0.0.0.0       /" >>"$TEMP_FILE_PATH"
+awk '!seen[$0]++' "$TEMP_FILE_PATH" > "${TEMP_FILE_PATH}.dedup"
+mv "${TEMP_FILE_PATH}.dedup" "$TEMP_FILE_PATH"
+cat "$TEMP_FILE_PATH" >"$HOSTS_FILE_PATH"
 
-awk -i inplace '!seen[$0]++' $TEMP_FILE_PATH
-sed -i -e 's/0.0.0.0.*#/# /g' $TEMP_FILE_PATH
-cat $TEMP_FILE_PATH >$HOSTS_FILE_PATH
-
-echo -e ">>${Green} [End] updating /etc/hosts ${Color_Off}"
+echo ">> [End] updating /etc/hosts"

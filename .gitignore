@@ -8,5 +8,21 @@ testfile
 test.js
 test.sh
 *.tmp
+*.bak
+.env
+.dev.vars
+.wrangler/
+.astro/
+fireblock.json
+data/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
 
 package-lock.json
+!web/package-lock.json
+.next/
+*.tsbuildinfo
